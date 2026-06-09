@@ -17,3 +17,10 @@ class TaskCreateSchema(BaseModel):
 
 class TaskAssignSchema(BaseModel):
     email: EmailStr
+
+class TaskStatusUpdateSchema(BaseModel):
+    status: Literal[
+        "To Do",
+        "In Progress",
+        "Done"
+    ]
