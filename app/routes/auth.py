@@ -150,7 +150,9 @@ async def forgot_password(
         "message": "OTP sent successfully"
     }
 
-##& Reset Password
+##& -----------------------------------------------------------------------------------------
+#&                              Reset Password
+##& -----------------------------------------------------------------------------------------
 @router.post("/reset-password")
 async def reset_password(
     email: str,
