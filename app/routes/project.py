@@ -12,6 +12,12 @@ from app.schemas.project import (
     ProjectCreateSchema,
     InviteCollaboratorSchema
 )
+from app.utils.project_roles import (
+    get_project_role
+)
+from app.utils.permissions import (
+    has_permission
+)
 from app.dependencies.auth import get_current_user
 from app.database.mongodb import project, users
 
@@ -34,9 +40,12 @@ async def create_project(
     new_project = {
         "name": project_data.name,
         "description": project_data.description,
-        "own_id": str(current_user["_id"]),
-        "owner_email": current_user["email"],
-        "collaborators": [current_user["email"]]
+        "members": [
+            {
+                "email": current_user["email"],
+                "role": "Owner"
+            }
+        ]
     }
 
     await project.insert_one(new_project)
@@ -64,36 +73,68 @@ async def invite_collab(
             detail="Project not found"
         )
     
-    if current_user["email"] not in project_data["collaborators"]:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Not authorized"
-        )
-    
-    existing_user = await users.find_one(
-        { "email": payload.email }
+    role = get_project_role(
+        project_data,
+        current_user["email"]
     )
 
-    if not existing_user:
+    if not has_permission(
+        role,
+        "invite_user"
+    ):
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="User does not exist"
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Permission denied"
         )
     
-    if payload.email in project_data["collaborators"]:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="User already collaborator"
-        )
-    
+    for member in project_data["members"]:
+        if member["email"] == payload.email:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="User already member"
+            )
+        
     await project.update_one(
         { "_id": ObjectId(project_id) },
         {
             "$push": {
-                "collaborators": payload.email
+                "members": {
+                    "email": payload.email,
+                    "role": payload.role
+                }
             }
         }
     )
+    # if current_user["email"] not in project_data["collaborators"]:
+    #     raise HTTPException(
+    #         status_code=status.HTTP_403_FORBIDDEN,
+    #         detail="Not authorized"
+    #     )
+    
+    # existing_user = await users.find_one(
+    #     { "email": payload.email }
+    # )
+
+    # if not existing_user:
+    #     raise HTTPException(
+    #         status_code=status.HTTP_404_NOT_FOUND,
+    #         detail="User does not exist"
+    #     )
+    
+    # if payload.email in project_data["collaborators"]:
+    #     raise HTTPException(
+    #         status_code=status.HTTP_400_BAD_REQUEST,
+    #         detail="User already collaborator"
+    #     )
+    
+    # await project.update_one(
+    #     { "_id": ObjectId(project_id) },
+    #     {
+    #         "$push": {
+    #             "collaborators": payload.email
+    #         }
+    #     }
+    # )
 
     return {
         "message": "Collaborator added successfully"

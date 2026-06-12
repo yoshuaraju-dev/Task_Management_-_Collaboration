@@ -1,6 +1,14 @@
 from pydantic import BaseModel, Field, field_validator, EmailStr
 from datetime import datetime
 from bson import ObjectId
+from typing import Literal
+
+ProjectRole = Literal[
+    "Owner",
+    "Admin",
+    "Member",
+    "Viewer"
+]
 
 class ProjectCreateSchema(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
@@ -14,3 +22,4 @@ class ProjectCreateSchema(BaseModel):
     
 class InviteCollaboratorSchema(BaseModel):
     email: EmailStr
+    role: ProjectRole

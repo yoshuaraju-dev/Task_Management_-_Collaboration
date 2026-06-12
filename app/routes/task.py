@@ -1,10 +1,17 @@
+import os
+import uuid
+
 from fastapi import (
     APIRouter,
     Depends,
     HTTPException,
     status,
-    Query
+    Query,
+    UploadFile,
+    File,
 )
+from fastapi.responses import StreamingResponse
+from pydantic import UUID4 as uuid4
 from bson import ObjectId
 from typing import Dict
 from datetime import date
@@ -18,7 +25,15 @@ from app.dependencies.auth import get_current_user
 from app.database.mongodb import (
     project,
     tasks,
-    users
+    users,
+    file_pointer
+)
+from app.utils.project_roles import (
+    get_project_role,
+    is_project_member
+)
+from app.utils.permissions import (
+    has_permission
 )
 
 router = APIRouter(prefix="/tasks", tags=["Tasks"])
@@ -45,11 +60,25 @@ async def create_task(
             detail="Project not found"
         )
     
-    if current_user["email"] not in project_data["collaborators"]:
+    role = get_project_role(
+        project_data,
+        current_user["email"]
+    )
+    
+    if not has_permission(
+        role,
+        "create_task"
+    ):
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You are not a collaborator pf this project"
+            status_code=403,
+            detail="Permission denied"
         )
+
+    # if current_user["email"] not in project_data["collaborators"]:
+    #     raise HTTPException(
+    #         status_code=status.HTTP_403_FORBIDDEN,
+    #         detail="You are not a collaborator pf this project"
+    #     )
     
     new_task = {
         "title": task_data.title,
@@ -105,17 +134,37 @@ async def assign_task(
             detail="Project not found"
         )
     
-    if current_user["email"] not in project_data["collaborators"]:
+    role = get_project_role(
+        project_data,
+        current_user["email"]
+    )
+
+    if not has_permission(
+        role,
+        "assign_task"
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Not Authorized"
+            detail="Permission denied"
         )
     
-    if task_data["assigned_to"] is not None:
+    if task_data.get("assigned_to") is not None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Task already assigned"
         )
+    
+    # if current_user["email"] not in project_data["collaborators"]:
+    #     raise HTTPException(
+    #         status_code=status.HTTP_403_FORBIDDEN,
+    #         detail="Not Authorized"
+    #     )
+    
+    # if task_data["assigned_to"] is not None:
+    #     raise HTTPException(
+    #         status_code=status.HTTP_400_BAD_REQUEST,
+    #         detail="Task already assigned"
+    #     )
     
     user = await users.find_one(
         { "email": payload.email }
@@ -127,10 +176,13 @@ async def assign_task(
             detail="User not found"
         )
     
-    if payload.email not in project_data["collaborators"]:
+    if not is_project_member(
+        project_data,
+        payload.email
+    ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="User is not a collaborator of this project"
+            detail="User is not a project member"
         )
     
     await tasks.update_one(
@@ -212,11 +264,22 @@ async def view_project_tsks(
             detail="Project not found"
         )
     
-    if current_user["email"] not in project_data["collaborators"]:
+    role = get_project_role(
+        project_data,
+        current_user["email"]
+    )
+
+    if role is None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access  denied"
+            detail="Access denied"
         )
+
+    # if current_user["email"] not in project_data["collaborators"]:
+    #     raise HTTPException(
+    #         status_code=status.HTTP_403_FORBIDDEN,
+    #         detail="Access  denied"
+    #     )
     
     project_tasks = await tasks.find(
         {
@@ -247,9 +310,24 @@ async def filter_tasks(
 ):
     query = {}
 
+    user_projects = await project.find(
+        {
+            "members.email": current_user["email"]
+        }
+    ).to_list(length=None)
+
+    allowed_protect_ids = [
+        str(p["_id"])
+        for p in user_projects
+    ]
+
+    query["project_id"] = {
+        "$in": allowed_protect_ids
+    }
+
     if assigned_to:
         query["assigned_to"] = assigned_to
-
+    
     if status_filter:
         query["status"] = status_filter
 
@@ -257,22 +335,11 @@ async def filter_tasks(
         query["due_date"] = str(due_date)
 
     if project_id:
-        project_data = await project.find_one(
-            { "_id": ObjectId(project_id) }
-        )
-
-        if not project_data:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Project not found"
-            )
-        
-        if current_user["email"] not in project_data["collaborators"]:
+        if project_id not in allowed_protect_ids:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Access denied"
             )
-        
         query["project_id"] = project_id
     
     filtered_tasks = await tasks.find(
@@ -286,3 +353,92 @@ async def filter_tasks(
         "count": len(filtered_tasks),
         "tasks": filtered_tasks
     }
+
+##& ----------------------------------------------------------------------
+#&                  Upload Directory
+##& ----------------------------------------------------------------------
+@router.post("/{task_id}/attachments")
+async def upload_attachments(
+    task_id: str,
+    file: UploadFile = File(...),
+    current_user: Dict = Depends(get_current_user)
+):
+    task_data = await tasks.find_one(
+        { "_id": ObjectId(task_id) }
+    )
+
+    if not task_data:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Task not found"
+        )
+    
+    project_data = await project.find_one(
+        {
+            "_id": ObjectId(
+                task_data["project_id"]
+            )
+        }
+    )
+
+    role = get_project_role(
+        project_data,
+        current_user["email"]
+    )
+
+    if role is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied"
+        )
+    
+
+    content = await file.read()
+
+    file_id = await file_pointer.upload_from_stream(
+        file.filename,
+        content
+    )
+
+    attachment = {
+        "task_id": str(task_id),
+        "file_id": str(file_id),
+        "file_name": file.filename,
+        "content_type": file.content_type,
+        "uploaded_by": current_user["email"]
+    }
+
+    await tasks.update_one(
+        {
+            "_id": ObjectId(task_id)
+        },
+        {
+            "$push": {
+                "attachments": attachment
+            }
+        }
+    )
+
+    return {
+        "message": "Attachment uploaded successfully",
+        "attachment": attachment
+    }
+
+##& --------------------------------------------------------------
+#&              Download Content
+##& --------------------------------------------------------------
+@router.get("/files/{file_id}")
+async def download_files(
+    file_id: str
+):
+    stream = await file_pointer.open_download_stream(
+        ObjectId(file_id)
+    )
+
+    return StreamingResponse(
+        stream,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f"attachment; filename={stream.filename}"
+        }
+    )
